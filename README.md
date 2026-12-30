@@ -1,61 +1,70 @@
 # GemLens
 
-SECS/GEM 通讯取证工具。输入是机台与 EAP 之间的报文日志，输出是一份能指到具体报文和时刻的报告，以及一个打开就能看的网页分析台。仓库里带一台可注入故障的虚拟机台，用来复现故障现场、验证规则。
+[![ci](https://github.com/sxfhhhfg/gemlens/actions/workflows/ci.yml/badge.svg)](https://github.com/sxfhhhfg/gemlens/actions/workflows/ci.yml)
+[![python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](#quick-start)
+[![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-要求 Python ≥ 3.10，只用标准库。产线 EAP 机器上不去外网，`pip install` 走不通的工具在 fab 里等于不存在，所以这里没有第三方依赖，也不联网。
+**Communications forensics for SECS/GEM.** GemLens takes the message log between a semiconductor tool and its MES/EAP and turns it into a report that points at a specific frame at a specific moment — plus a browser console you can just open and read. A fault-injecting virtual tool ships in the repo, so every rule can be reproduced and re-verified.
+
+Chinese version: [README.zh-CN.md](README.zh-CN.md).
+
+Python ≥ 3.10, standard library only. `pip install` does not work on an EAP machine in the fab, and a tool that cannot be installed is a tool that does not exist there — so there are no third-party dependencies and no network access.
 
 ```bash
-python -m gemlens selftest      # 跑 9 个故障剧本，验证 11 处期望检出全部命中、健康基线零误报
-python -m gemlens serve         # 打开 Web 取证分析台（http://127.0.0.1:8770）
+python -m gemlens selftest      # run 9 fault scenarios, verify 11/11 expected findings, zero false positives on the healthy baseline
+python -m gemlens serve         # open the forensics console (http://127.0.0.1:8770)
 ```
 
-## 1. 要解决的问题
+![GemLens console — overview](docs/screenshots/overview.png)
 
-半导体机台与 MES/EAP 之间的交互都走 SECS-II / HSMS-SS（SEMI E5 / E37）和 GEM（SEMI E30）。标准几十年没变，排障手段却基本停在原地：
+## 1. The problem
 
-- 手上只有 hex dump，或者厂商自己定义的日志格式，换一家机台就得重学一遍；
-- 出问题时是几万行报文，找 `S6F11` 靠 `Ctrl+F`；
-- "机台不回消息"这句话没法定责：是交换机丢包、机台线程卡死，还是 EAP 自己的逻辑写错了？这三种结论对应三个不同的责任方；
-- E30 Trace 断流不报错，SPC/APC 的数据静默失真，等良率异常时已经过了几个批次；
-- 报警太密，操作员习惯性静音，真正致命的那条被淹掉。
+Every interaction between a tool and MES/EAP goes through SECS-II / HSMS-SS (SEMI E5 / E37) and GEM (SEMI E30). The standards have not changed in decades; the debugging tooling around them barely moved:
 
-这些现象都属于通讯层，代价落在良率和产能上。GemLens 做的是把报文翻译成业务语言这一层，不绑定特定厂商：只要对端说 SECS/GEM，抓包就能分析。
+- All you have is a hex dump, or a vendor-specific log format that has to be relearned per tool vendor;
+- When something breaks it is tens of thousands of lines, and finding `S6F11` means `Ctrl+F`;
+- "The tool didn't answer" assigns no responsibility: a switch dropping packets, a wedged thread on the tool, and a logic bug in the EAP are three different owners;
+- An E30 trace that silently stops does not raise anything — SPC/APC data is quietly wrong until yield moves, several lots later;
+- Alarms fire so often that operators mute them, and the one that mattered is buried.
 
-## 2. 它具体回答什么
+All of these are link-layer problems whose cost lands on yield and throughput. GemLens is the translation layer from frames to process language; it is not tied to any vendor, only to the protocol.
 
-| 现场问题 | GemLens 的答案 |
+## 2. What it actually answers
+
+| Question on the floor | What GemLens returns |
 | --- | --- |
-| "T3 超时了，到底怪谁？" | 事务级证据：哪个 system bytes、什么时刻发出、多久没回，并区分"没送达 / 送了没回 / 回了没收到"三种成因 |
-| "Host 收不到事件，机台说它发了" | 检查 S2F33 定义 → S2F35 关联 → S2F37 使能这条链路上到底断在哪一步 |
-| "SPC 数据有缺口，谁丢的？" | 用 E30 的 SMPLN 序列号与 DSPER 间隔算出缺口位置和缺失样本数 |
-| "报警太多，操作员不看了" | 识别报警风暴窗口与重复报警，给出根因合并建议 |
-| "为什么这次停线是必然的？" | 把报警与 Trace 趋势关联：报警前反射功率峰值已上升 382%，属于可预测的漂移型失效 |
-| "链路闪断恢复后，状态对得上吗？" | 检查重连后是否重新走 S1F13/S1F17，并把"随链路一起丢失的事务"与"机台收到不回"分开定责 |
-| "命令发出去了，机台到底动没动？" | 用 S1F17 请求 + CEID 1 事件核对控制状态，而不是只看 S1F18 的应答码 |
-| "这段日志到底是哪台机、哪一片、什么状态？" | 重建 E79 工艺状态带与 E10 时间桶，算出可用率与节拍 |
+| "T3 expired — whose fault is it?" | Transaction-level evidence: which system bytes, when it was sent, how long the reply never came, and whether it was *not delivered*, *delivered but unanswered*, or *answered but not received* |
+| "Host sees no events; the tool says it sent them" | Checks the S2F33 define → S2F35 link → S2F37 enable chain and says exactly which step is broken |
+| "There is a hole in the SPC data — who dropped it?" | Uses E30 `SMPLN` sequence numbers and `DSPER` intervals to locate the gap and count missing samples |
+| "Too many alarms, operators stopped looking" | Detects alarm-storm windows and repeating alarms, and suggests root-cause consolidation |
+| "Why was this downtime inevitable?" | Correlates alarms with trace trends: reflected power had already risen 382% before the alarm — a predictable drift-type failure |
+| "The link flapped; is state consistent after reconnect?" | Checks whether S1F13/S1F17 are re-run, and separates "transactions lost with the link" from "tool received but never answered" |
+| "The command was sent — did the tool actually move?" | Cross-checks the S1F17 request against CEID 1 control-state events instead of trusting the S1F18 ack code |
+| "Which tool, which wafer, which state is this log?" | Rebuilds E79 process-state bands and E10 time buckets, then derives availability and cycle time |
 
-## 3. 快速开始
+## 3. Quick start
 
 ```bash
-git clone <this-repo> && cd gemlens
+git clone https://github.com/sxfhhhfg/gemlens.git
+cd gemlens
 
-# 1) 自检：跑 9 个剧本（每个都会现场起一台虚拟机台 + 一条可注入故障的链路）
+# 1) Self-test: 9 scenarios, each spinning up a virtual tool and a fault-injecting link
 python -m gemlens selftest
 
-# 2) Web 取证分析台
+# 2) Forensics console
 python -m gemlens serve --port 8770
 
-# 3) 命令行跑单个剧本，落一份抓包
+# 3) Run one scenario and write a capture plus a report
 python -m gemlens simulate --scenario rf-drift --out captures/rf-drift.jsonl --report reports/rf-drift.md
 
-# 4) 分析任意抓包（GemLens jsonl 或现场导出的文本日志）
+# 4) Analyze any capture (GemLens jsonl, or a text log exported from the floor)
 python -m gemlens analyze captures/rf-drift.jsonl --md reports/out.md
 
-# 5) 单条报文解码（排查现场最常用的功能）
+# 5) Decode a single message — the most used command on site
 python -m gemlens decode --hex "00000026ffff810d0000000200000102410d5649525455414c2d45544348314105312e302e30"
 ```
 
-`selftest` 的真实输出：
+Real `selftest` output (CLI strings are Chinese; frame counts vary by a few dozen per run):
 
 ```
 GemLens 1.1.0 自检：9 个剧本
@@ -76,32 +85,47 @@ state-silent        32     1     1     0     0  PASS
 全部通过
 ```
 
-第一行是 baseline：健康场景必须零误报。排障工具乱报警两次，工程师就会卸载它，这个门槛比多检出几条更重要。
+The first row is the baseline: a healthy scenario must produce zero findings. A troubleshooting tool that cries wolf twice gets uninstalled, and that threshold matters more than catching a few more cases.
 
-帧数每次跑都会浮动几十帧——剧本用的是真实时间和真实 TCP，不是 mock 时钟；检出集合是稳定的。
+Frame counts drift by a few dozen per run — the scenarios use real time and real TCP, not a mocked clock. The set of detected findings is stable.
 
-## 4. 输出长什么样
+## 4. The console
 
-`examples/rf-drift.md` 节选（完整报告见 [examples/](examples)；采集是真实时间跑的，峰值与百分比每次略有不同）：
+`python -m gemlens serve` gives five views: overview, message sequence, packet list (hex + SML side by side), state and trends, and findings. The front end is plain JavaScript and SVG — no build step, no CDN, so it also works on an isolated line. (The UI strings are Chinese; message names, stream/function and SML output are standard SEMI.)
+
+**Message sequence** — the ladder is the whole conversation; red dashed rows are T3 timeouts that never closed, amber dashed rows are transactions lost when the link was rebuilt.
+
+![GemLens console — HSMS message sequence](docs/screenshots/sequence.png)
+
+**Packet detail** — raw bytes including the 4-byte length prefix, the decoded SML tree, transaction state and latency for the selected frame.
+
+![GemLens console — packet detail with hex and SML](docs/screenshots/packet-detail.png)
+
+**Findings** — severity-ordered, each linked to the frames that prove it, with a disposition advice line instead of a bare alert.
+
+![GemLens console — findings](docs/screenshots/findings.png)
+
+## 5. What the report looks like
+
+Excerpt from `examples/rf-drift.md`, translated here — the generated report itself is in Chinese. Full reports are in [examples/](examples); captures run in real time, so peaks and percentages vary slightly per run:
 
 ```markdown
-## 快速处置顺序
+## Disposition order
 
-1. 🔴 严重 · `E5-ALARM-PRECEDED-BY-DRIFT` · 报警发生前反射功率峰值已上升 422%
-   → 处置：把 SV:RFReflectedPower 的"跨片峰值"纳入 SPC 监控并设置预警线（如报警阈值的 60%），
-     在报警前触发匹配网络 PM，而不是等停线。
+1. 🔴 critical · `E5-ALARM-PRECEDED-BY-DRIFT` · reflected power peak rose 422% before the alarm
+   → Do: put the "cross-wafer peak" of SV:RFReflectedPower under SPC with a warning line (e.g. 60% of the alarm
+     threshold) and trigger match-network PM before the alarm, instead of waiting for the line to stop.
 
-### 2.1 🔴 严重 · `E5-ALARM-PRECEDED-BY-DRIFT` · 报警发生前反射功率峰值已上升 422%
+### 2.1 🔴 critical · `E5-ALARM-PRECEDED-BY-DRIFT` · reflected power peak rose 422% before the alarm
 
-报警时刻前 7 个 Trace 样本显示 SV:RFReflectedPower 峰值由 6.2W 升至 32.3W，且跨越了多次加工。
-这说明 ALID 1001 只是"最后一根稻草"，真正的失效在更早的片号上已经开始；只按报警时间点做复盘会漏掉根因。
+The 7 trace samples before the alarm show SV:RFReflectedPower peaking from 6.2 W to 32.3 W, across several
+runs. ALID 1001 is only the last straw; the real failure started on earlier wafers, and a review anchored on the
+alarm timestamp will miss the root cause.
 ```
 
-Web 分析台（`python -m gemlens serve`）有五个视图：概览、消息序列图、报文列表（hex + SML 双栏）、状态与趋势、异常清单。前端是原生 JS + SVG，没有构建步骤，也没有 CDN 依赖。
+The ordering is intentional: disposition order first, severity-sorted, each item with a concrete action; and the limitations of this capture at the end — how long the window was, whether T3 was compressed, which conclusions do not hold when trace was never started. A troubleshooting report that does not say "what this data cannot prove" is easily read as "no findings means no problems".
 
-报告的组织顺序是故意的：开头是快速处置顺序，按严重度排，每条给出具体动作；结尾是本次采集的局限，写清窗口多长、T3 是否被压缩、没启动 Trace 时哪些结论不成立。排障报告如果不写"这份数据证明不了什么"，很容易被读成"没检出就是没问题"。
-
-## 5. 架构
+## 6. Architecture
 
 ```text
                  ┌──────────────────────────────────────────────────────┐
@@ -109,10 +133,10 @@ Web 分析台（`python -m gemlens serve`）有五个视图：概览、消息序
                  └──────────────────────────────────────────────────────┘
    ┌────────────┐   ┌───────────────┐   ┌──────────────┐   ┌─────────────┐
    │  secs      │   │  hsms         │   │  gem         │   │  forensics  │
-   │  E5 编解码 │──▶│  E37 会话     │──▶│  E30 语义    │──▶│  取证分析   │
-   │  SML 解析  │   │  定时器/控制  │   │  虚拟机台    │   │  事务/规则  │
-   └────────────┘   │  链路故障代理 │   │  GEM Host    │   │  报告       │
-                    └───────────────┘   │  故障剧本    │   └──────┬──────┘
+   │  E5 codec  │──▶│  E37 session  │──▶│  E30 model   │──▶│  analysis   │
+   │  SML parse │   │  timers/ctrl  │   │  virtual tool│   │  txn/rules  │
+   └────────────┘   │  fault proxy  │   │  GEM host    │   │  report     │
+                    └───────────────┘   │  scenarios   │   └──────┬──────┘
                                         └──────────────┘          │
                                                                   ▼
                                                      ┌───────────────────────┐
@@ -120,92 +144,92 @@ Web 分析台（`python -m gemlens serve`）有五个视图：概览、消息序
                                                      └───────────────────────┘
 ```
 
-数据流是单向的，中间只有一种格式（`capture`）：
+Data flows one way through a single intermediate format (`capture`):
 
 ```text
-实时抓包 ─┐                                   ┌─▶ Markdown 报告
-          ├─▶ capture(jsonl) ─▶ timeline ─▶ rules ─┤
-历史日志 ─┘    单一格式          事务/状态/趋势     └─▶ Web 分析台 / JSON
+live capture ─┐                                   ┌─▶ Markdown report
+              ├─▶ capture (jsonl) ─▶ timeline ─▶ rules ─┤
+imported log ─┘      one format        txn/state/trend  └─▶ console / JSON
 ```
 
-实时抓包和离线导入汇合在同一个 `Capture` 上，下游代码完全共用。这样"先抓后分析"和"在线看"不会给出两套口径——两套口径是排障工具最容易失去信任的方式。
+Live capture and offline import meet at the same `Capture`, so downstream code is shared. "Capture first, analyze later" and "watch it live" can never disagree — two different answers is the fastest way for a troubleshooting tool to lose trust.
 
-分层的职责边界和取舍写在 [docs/architecture.md](docs/architecture.md)。
+Layer boundaries and the trade-offs behind them are in [docs/architecture.md](docs/architecture.md).
 
-## 6. 内置剧本
+## 7. Built-in scenarios
 
-每个剧本起一台虚拟刻蚀机台（HSMS 被动端）、一条可编程的 TCP 链路代理和一个 GEM Host，跑完产出一份抓包。剧本里的"期望检出"和规则实现不共享任何代码路径，所以 selftest 能客观核对，而不是自己证明自己对。
+Each scenario starts a virtual etch tool (HSMS passive side), a programmable TCP link proxy and a GEM host, then produces one capture. The expected findings and the rule implementation share no code path, so `selftest` checks the rules objectively instead of proving itself right.
 
-| 剧本 | 注入的现场故障 | 期望检出 |
+| Scenario | Injected fault | Expected finding |
 | --- | --- | --- |
-| `baseline` | 无（健康基线） | 无（零误报） |
-| `rf-drift` | 射频反射功率每片抬升，最终越过报警阈值 | `E5-ALARM-PRECEDED-BY-DRIFT` |
-| `t3-timeout` | 链路丢弃 E2H 帧，S1F3 得不到回复 | `HSMS-T3-TIMEOUT` |
-| `trace-gap` | 随机丢帧导致 Trace 采样序号跳变 | `E30-TRACE-GAP` |
-| `link-flap` | TCP 闪断，Host 重连后未重新 S1F13 | `HSMS-TXN-LOST-ON-DISCONNECT`、`GEM-RECONNECT-NO-COMMS` |
-| `config-miss` | 使能了事件但漏做 S2F35 关联 | `GEM-EVENT-LINK-MISSING`、`GEM-EVENT-POLL-EMPTY` |
-| `alarm-storm` | He 泄漏叠加颗粒与气源异常，短时连续报警 | `E5-ALARM-FLOOD` |
-| `alarm-chatter` | 反射功率落在报警阈值附近反复越限 | `E5-ALARM-CHATTER`、`E5-ALARM-FLOOD` |
-| `state-silent` | S1F17 被接受但机台不上报控制状态事件 | `GEM-CONTROL-STATE-UNREPORTED` |
+| `baseline` | none (healthy baseline) | none (zero false positives) |
+| `rf-drift` | reflected power rises every wafer until it crosses the alarm threshold | `E5-ALARM-PRECEDED-BY-DRIFT` |
+| `t3-timeout` | link drops an E2H frame; S1F3 never gets a reply | `HSMS-T3-TIMEOUT` |
+| `trace-gap` | random frame loss makes trace sample sequence jump | `E30-TRACE-GAP` |
+| `link-flap` | TCP flap; host reconnects without a new S1F13 | `HSMS-TXN-LOST-ON-DISCONNECT`, `GEM-RECONNECT-NO-COMMS` |
+| `config-miss` | event enabled but the S2F35 link was never made | `GEM-EVENT-LINK-MISSING`, `GEM-EVENT-POLL-EMPTY` |
+| `alarm-storm` | He leak plus particle and gas-supply faults, alarms in a burst | `E5-ALARM-FLOOD` |
+| `alarm-chatter` | reflected power hovering at the threshold, crossing repeatedly | `E5-ALARM-CHATTER`, `E5-ALARM-FLOOD` |
+| `state-silent` | S1F17 accepted but the tool never reports control-state events | `GEM-CONTROL-STATE-UNREPORTED` |
 
-## 7. 规则目录
+## 8. Rule catalogue (23 rules)
 
-| 编号 | 严重度 | 现象 |
+| ID | Severity | Symptom |
 | --- | --- | --- |
-| `HSMS-T3-TIMEOUT` | 严重 | primary 在 T3 内没有回复 |
-| `HSMS-TXN-LOST-ON-DISCONNECT` | 警告 | 事务随链路中断丢失（与 T3 超时分列） |
-| `HSMS-ORPHAN-REPLY` | 警告 | 回复找不到对应请求 |
-| `HSMS-SYSBYTES-REUSE` | 严重 | 事务未闭合时 system bytes 被复用 |
-| `HSMS-NOT-SELECTED-DATA` | 严重 | Select 完成前收发数据报文 |
-| `HSMS-SELECT-REJECT` | 严重 | Select 被拒绝，链路进不了 Selected |
-| `SECS-DECODE-ERROR` | 严重 | 消息体不符合 E5 语法 |
-| `SECS-NEGATIVE-ACK` | 警告 | 应答码非 0（COMMACK/DRACK/LRACK/HCACK…） |
-| `SECS-SLOW-REPLY` | 警告 | 回复时延挤占 T3 预算 |
-| `GEM-CONTROL-STATE-UNREPORTED` | 严重 | 上线成功但没上报 CEID 1 控制状态事件 |
-| `GEM-EVENT-LINK-MISSING` | 严重 | 事件已使能但未关联报告（缺 S2F35） |
-| `GEM-EVENT-POLL-EMPTY` | 严重 | S6F15 点播返回空报告 |
-| `GEM-EVENT-PAIR-MISMATCH` | 警告 | Start/End、Set/Cleared 事件不成对 |
-| `GEM-RPT-UNDEFINED` | 警告 | 上报引用了未定义的 RPTID |
-| `GEM-RECONNECT-NO-COMMS` | 严重 | 链路重建后未重新 S1F13 |
-| `E30-TRACE-GAP` | 严重 | Trace 采样序号跳变 / 间隔超限 |
-| `E30-TRACE-DUPLICATE` | 警告 | Trace 采样序号重复或倒序 |
-| `E30-TRACE-NO-DATA` | 严重 | Trace 已启动但无数据 |
-| `E5-ALARM-FLOOD` | 警告 | 短窗口内报警风暴 |
-| `E5-ALARM-CHATTER` | 警告 | 同一报警在阈值附近反复抖动 |
-| `E5-ALARM-STUCK` | 警告 | 报警长时间未解除 |
-| `E5-ALARM-UNKNOWN-ALID` | 提示 | 出现字典外的私有 ALID |
-| `E5-ALARM-PRECEDED-BY-DRIFT` | 严重 | 报警前 Trace 已呈单调漂移 |
+| `HSMS-T3-TIMEOUT` | critical | primary got no reply within T3 |
+| `HSMS-TXN-LOST-ON-DISCONNECT` | warning | transaction lost with the link (reported separately from T3 timeouts) |
+| `HSMS-ORPHAN-REPLY` | warning | reply with no matching request |
+| `HSMS-SYSBYTES-REUSE` | critical | system bytes reused while a transaction was still open |
+| `HSMS-NOT-SELECTED-DATA` | critical | data messages exchanged before Select completed |
+| `HSMS-SELECT-REJECT` | critical | Select rejected, link never reaches Selected |
+| `SECS-DECODE-ERROR` | critical | message body violates E5 syntax |
+| `SECS-NEGATIVE-ACK` | warning | non-zero ack code (COMMACK/DRACK/LRACK/HCACK…) |
+| `SECS-SLOW-REPLY` | warning | reply latency eats the T3 budget |
+| `GEM-CONTROL-STATE-UNREPORTED` | critical | online succeeded but no CEID 1 control-state event |
+| `GEM-EVENT-LINK-MISSING` | critical | event enabled but not linked to a report (S2F35 missing) |
+| `GEM-EVENT-POLL-EMPTY` | critical | S6F15 poll returns an empty report |
+| `GEM-EVENT-PAIR-MISMATCH` | warning | Start/End, Set/Cleared events not paired |
+| `GEM-RPT-UNDEFINED` | warning | report references an undefined RPTID |
+| `GEM-RECONNECT-NO-COMMS` | critical | no new S1F13 after the link was rebuilt |
+| `E30-TRACE-GAP` | critical | trace sample sequence jump / interval overrun |
+| `E30-TRACE-DUPLICATE` | warning | trace sample sequence duplicated or going backwards |
+| `E30-TRACE-NO-DATA` | critical | trace started but produced no data |
+| `E5-ALARM-FLOOD` | warning | alarm storm within a short window |
+| `E5-ALARM-CHATTER` | warning | same alarm oscillating around its threshold |
+| `E5-ALARM-STUCK` | warning | alarm not cleared for a long time |
+| `E5-ALARM-UNKNOWN-ALID` | info | private ALID outside the dictionary |
+| `E5-ALARM-PRECEDED-BY-DRIFT` | critical | trace already drifting monotonically before the alarm |
 
-每条规则的判定依据、误报边界和处置动作见 [docs/rules.md](docs/rules.md)。
+Rationale, false-positive boundaries and disposition actions per rule: [docs/rules.md](docs/rules.md).
 
-## 8. 几个刻意的取舍
+## 9. Deliberate trade-offs
 
-**不用第三方库，包括 Web 框架。**
-代价是 `http.server` 的接口比 Flask 啰嗦，前端得手写 DOM 和 SVG。换来的是拷一个目录到产线机器上就能跑，`python -m gemlens serve` 不用先解决依赖。这条取舍对现场部署是决定性的，对代码洁癖不是。
+**No third-party libraries, including web frameworks.**
+The cost is that `http.server` is more verbose than Flask and the front end has to hand-write DOM and SVG. What it buys: copy a directory onto a line machine and it runs; `python -m gemlens serve` never has to resolve dependencies first. For on-site deployment that is decisive, even if it is not what code purists would pick.
 
-**证据与真值分开。**
-链路代理注入的故障只写进 capture 的 `fault` 记录，规则引擎不读它。规则看到的永远是接收端实际收到的东西。如果规则能读到真值，selftest 的检出率就没有意义了——那只是在验证答案抄得对不对。
+**Evidence and ground truth are kept apart.**
+Faults injected by the link proxy are only recorded as `fault` entries in the capture, and the rule engine never reads them. Rules only ever see what the receiving end actually got. If rules could read ground truth, the `selftest` detection rate would be meaningless — it would only verify that the answer was copied correctly.
 
-**没有证据就不下结论。**
-每条 finding 必须能指到具体报文（`evidence` 里的 seq）。做不到的猜测不写进报告。宁可少报几条，也不要变成"又一个会误报的监控"。
+**No finding without evidence.**
+Every finding must point at specific frames (sequence numbers in `evidence`). Speculation that cannot do that is not written into the report. Better to report less than to become "yet another monitor that cries wolf".
 
-**把标准里的坑显式化。**
-`List` 的长度是元素个数不是字节数；请求与回复的 Session ID 不同，配对只能靠 system bytes；控制报文的 Header Byte 3/4 各家填法不一样；S9Fx 的 function 是奇数，但它其实是回复；两端各自从 1 开始分配 system bytes，机台上抛的 S5F1/S6F11 会和 Host 的在途请求撞号——"收到不相干的回复"多半是这么来的。这些在代码注释和 [docs/secs-gem-primer.md](docs/secs-gem-primer.md) 里都写了，因为它们恰好是现场最容易判错的地方。
+**Make the standard's sharp edges explicit.**
+A `List` length is an element count, not a byte count; request and reply use different session IDs, so pairing can only use system bytes; header bytes 3/4 of control messages are filled differently per vendor; `S9Fx` function numbers are odd but they are actually replies; both ends allocate system bytes from 1 independently, so an S5F1/S6F11 initiated by the tool will collide with an in-flight host request — "we received an unrelated reply" almost always comes from this. These are documented in code comments and in [docs/secs-gem-primer.md](docs/secs-gem-primer.md), because they are exactly the places where on-site judgement goes wrong.
 
-## 9. 适用范围与明确的非目标
+## 10. Scope and explicit non-goals
 
-**适用**：任何说 SECS-II / HSMS-SS / GEM 的设备与 EAP；单会话（HSMS-SS）拓扑。
+**Supported**: any equipment and EAP speaking SECS-II / HSMS-SS / GEM; single-session (HSMS-SS) topology.
 
-**不实现**（不是遗漏，是和通讯取证正交，写出来免得被误用）：
+**Not implemented** — not an oversight, just orthogonal to communications forensics, listed so it is not misused:
 
-- E37 Block Transfer（>16MB 的巨型消息，实际产线极少使用）；
-- HSMS-GS（General Session，多会话）；
-- E40/E94 作业管理、E87/E90 载具与基板追踪（通常由 MES 侧承担）；
-- 配方管理（E42/E139）。
+- E37 Block Transfer (messages above 16 MB, very rare on a real line);
+- HSMS-GS (general session, multiple sessions);
+- E40/E94 job management, E87/E90 carrier and substrate tracking (usually the MES side);
+- Recipe management (E42/E139).
 
-## 10. 作为库使用
+## 11. Use as a library
 
-不装 CLI 也能用，编解码和会话都是普通库接口：
+The CLI is optional; codec and session are plain library interfaces:
 
 ```python
 import asyncio
@@ -216,7 +240,7 @@ async def main():
     host = HsmsSession("active", "10.1.2.3", 5000, device_id=0,
                        timers=Timers(t3=45), max_connect_attempts=3)
     await host.start()
-    await host.wait_ready(10)                       # 连接 + Select
+    await host.wait_ready(10)                       # connect + Select
 
     reply = await host.request(SecsMessage(1, 13, wbit=True,
                   body=L(A("EAP"), A("1.0.0"))))    # S1F13 → S1F14
@@ -226,7 +250,7 @@ async def main():
 asyncio.run(main())
 ```
 
-分析侧同样可以直接调用：
+The analysis side is equally direct:
 
 ```python
 from gemlens.forensics import load, analyze, render_markdown
@@ -236,54 +260,52 @@ print(analysis["summary"]["verdict"])
 print(render_markdown(analysis)[:400])
 ```
 
-## 11. 接入真实机台
+## 12. Capturing from a real tool
 
-1. **抓包**：在 Host 侧镜像或抓取 HSMS 端口（常见 TCP 5000），或者让 EAP 把收发报文落成 `<时间> <方向> <hex>` 的文本日志。前者省事，后者最准——那是 Host 自己看到的字节。
-2. **导入**：`python -m gemlens analyze your.log --md report.md`
-3. **校准**：把 capture 的 `meta.timers` 改成现场实际的 T3/T6。T3 不对，超时判定就会偏，这是最容易忽略也最容易踩的一步。
+1. **Capture**: mirror or tap the HSMS port on the host side (commonly TCP 5000), or have the EAP write frames as a `<time> <direction> <hex>` text log. The tap is easier; the EAP log is more exact — those are the bytes the host itself saw.
+2. **Import**: `python -m gemlens analyze your.log --md report.md`
+3. **Calibrate**: set `meta.timers` in the capture to the real T3/T6. Wrong T3 skews every timeout verdict — the easiest step to skip and the easiest to get bitten by.
 
-格式说明见 [docs/log-formats.md](docs/log-formats.md)。
+Format details: [docs/log-formats.md](docs/log-formats.md).
 
-## 12. 目录结构
+## 13. Repository layout
 
 ```text
 gemlens/
 ├── gemlens/
-│   ├── secs/         E5 数据项编解码 + SML 解析
-│   ├── hsms/         E37 组帧、会话、链路故障代理
-│   ├── gem/          E30 语义模型、虚拟机台、Host、故障剧本
-│   ├── forensics/    摄取、时间轴重建、规则引擎、报告
-│   ├── api/          零依赖 HTTP 服务
-│   ├── web/          单页分析台（原生 JS + SVG）
-│   └── cli.py        命令行入口
-├── tests/            81 个单测（编解码/组帧/会话/规则/工艺模型/CLI）
-├── examples/         9 份示例抓包 + 示例报告
-└── docs/             架构、规则手册、SECS/GEM 速通、日志格式
+│   ├── secs/         E5 item codec + SML parser
+│   ├── hsms/         E37 framing, session, link fault proxy
+│   ├── gem/          E30 semantic model, virtual tool, host, scenarios
+│   ├── forensics/    ingest, timeline rebuild, rule engine, report
+│   ├── api/          zero-dependency HTTP server
+│   ├── web/          single-page console (plain JS + SVG)
+│   └── cli.py        command line entry point
+├── tests/            81 unit tests (codec/framing/session/rules/process model/CLI)
+├── examples/         9 sample captures + sample reports
+└── docs/             architecture, rule manual, SECS/GEM primer, log formats
 ```
 
-## 13. 测试
+## 14. Tests
 
 ```bash
 python -m pytest -q          # 81 passed
-python -m gemlens selftest   # 检出率 11/11，基线零误报
+python -m gemlens selftest   # detection 11/11, zero false positives on baseline
 ```
 
-CI（GitHub Actions）在 Python 3.10 / 3.11 / 3.12 上跑这两步。
+CI (GitHub Actions) runs both on Python 3.10 / 3.11 / 3.12: [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-单测覆盖编解码、组帧、会话、规则、工艺模型和 CLI。除此之外，`tests/test_forensics.py` 对 `examples/` 里每份抓包做参数化回归，期望值直接写在测试文件里，不复用剧本定义中的 `expected`——共用一份数据的话，测试就退化成用答案验证答案。
+Unit tests cover codec, framing, session, rules, process model and CLI. Beyond that, `tests/test_forensics.py` runs a parameterised regression over every capture in `examples/`, with expectations written in the test file rather than reused from the scenario definitions — sharing one source would degrade the tests into checking the answer against itself.
 
-## 14. 变更记录
+## 15. Changelog and references
 
-见 [CHANGELOG.md](CHANGELOG.md)。1.1.0 的主要变化：把"随链路中断丢失的事务"从 T3 超时里拆出来；新增 4 条规则（共 23 条）和 2 个剧本（共 9 个）；报告加了快速处置顺序和本次采集的局限；分析台补上事务丢失与 Trace 重复/抖动的可视化；修掉了机台上抛消息与在途请求 system bytes 撞号时被误当回复的会话层缺陷。
+See [CHANGELOG.md](CHANGELOG.md). Highlights of 1.1.0: transactions lost with the link are reported separately from T3 timeouts; four new rules (23 total) and two new scenarios (9 total); the report gained a disposition order and a limitations section; the console visualises lost transactions and trace duplication/jitter; and a session-layer defect was fixed where tool-initiated messages colliding with in-flight host requests were mistaken for replies.
 
-## 15. 参考资料
-
-- SEMI E5 —— SECS-II Message Content
-- SEMI E30 —— GEM（Generic Model for Communications and Control of Manufacturing Equipment）
-- SEMI E37 —— HSMS（High-Speed SECS Message Services）
-- SEMI E10 —— Definition and Measurement of Equipment Reliability, Availability, and Maintainability
-- SEMI E79 —— Definition and Measurement of Equipment Productivity
-- SEMI E5/E30 的 Stream/Function 语义表（见 [docs/secs-gem-primer.md](docs/secs-gem-primer.md)）
+- SEMI E5 — SECS-II Message Content
+- SEMI E30 — GEM (Generic Model for Communications and Control of Manufacturing Equipment)
+- SEMI E37 — HSMS (High-Speed SECS Message Services)
+- SEMI E10 — Equipment Reliability, Availability and Maintainability
+- SEMI E79 — Equipment Productivity
+- Stream/Function semantics: [docs/secs-gem-primer.md](docs/secs-gem-primer.md)
 
 ## License
 
