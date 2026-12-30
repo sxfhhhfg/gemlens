@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GemLens · SECS/GEM 通讯取证台</title>
+<link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark">GEM<span>LENS</span></span>
+      <span class="tagline">SECS/GEM 通讯取证台</span>
+    </div>
+    <div class="controls">
+      <label class="field">
+        <span>剧本</span>
+        <select id="scenario"></select>
+      </label>
+      <button id="reload" class="btn" title="重新采集并分析">重新采集</button>
+      <a id="report" class="btn ghost" href="#" download>下载报告</a>
+      <a id="capture" class="btn ghost" href="#" download>下载抓包</a>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis" aria-label="关键指标"></section>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <button class="tab" data-tab="overview" role="tab">概览</button>
+    <button class="tab" data-tab="timeline" role="tab">时间轴</button>
+    <button class="tab" data-tab="packets" role="tab">报文</button>
+    <button class="tab" data-tab="states" role="tab">状态与趋势</button>
+    <button class="tab" data-tab="findings" role="tab">异常</button>
+  </nav>
+
+  <main id="view" class="view"></main>
+
+  <footer class="footer">
+    <span>GemLens · 纯标准库实现 · 采集点 = Host 侧网卡</span>
+    <span id="meta-line"></span>
+  </footer>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

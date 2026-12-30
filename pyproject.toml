@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemlens"
+version = "1.1.0"
+description = "SECS/GEM 通讯取证与可观测性工具包：把半导体机台的 hex 日志变成能定责的时间轴"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "GemLens Contributors" }]
+keywords = [
+  "SECS",
+  "GEM",
+  "HSMS",
+  "SEMI",
+  "E5",
+  "E30",
+  "E37",
+  "semiconductor",
+  "equipment-automation",
+  "EAP",
+  "observability",
+  "forensics",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Manufacturing",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Interface Engine/Protocol Translator",
+  "Topic :: System :: Networking :: Monitoring",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+gemlens = "gemlens.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/"
+
+[tool.setuptools]
+packages = [
+  "gemlens",
+  "gemlens.secs",
+  "gemlens.hsms",
+  "gemlens.gem",
+  "gemlens.forensics",
+  "gemlens.api",
+]
+
+[tool.setuptools.package-data]
+gemlens = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
